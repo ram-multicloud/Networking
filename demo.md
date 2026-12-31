@@ -17,15 +17,18 @@
 Flow logs record **who talked to whom**, on which port, and whether it was accepted or rejected. They do not capture packet contents.
 
 ```mermaid
-flowchart LR
-  subgraph VPC
-    EC2[EC2 instance] --- ENI[Network interface]
-  end
-  ENI -. traffic metadata .-> FL[VPC Flow Logs]
-  FL --> CW[CloudWatch Logs]
-  FL --> S3[Amazon S3]
-  FL --> FH[Data Firehose]
-  S3 --> AT[Athena queries]
+graph LR
+    subgraph VPC
+        EC2[EC2 Instance] --- ENI[Network Interface]
+    end
+
+    ENI -.-> FL[VPC Flow Logs]
+
+    FL --> CW[CloudWatch Logs]
+    FL --> S3[Amazon S3]
+    FL --> FH[Data Firehose]
+
+    S3 --> AT[Athena Queries]
 ```
 
 **Sample record** (default format):
