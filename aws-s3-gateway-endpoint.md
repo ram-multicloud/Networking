@@ -1,319 +1,177 @@
-# AWS Gateway Endpoint for S3: Step by Step with EC2 Validation
+# S3 Gateway Endpoint: AWS Console Steps (us-east-1)
 
-## 1. What is it?
+**Goal:** a private EC2 instance reaches S3 without an Internet Gateway or NAT Gateway.
 
-A **Gateway VPC Endpoint** lets resources in your VPC reach Amazon S3 over the AWS network, without an Internet Gateway, NAT Gateway or public IP.
+Before you start, select **N. Virginia (us-east-1)** at the top right of the console. Console labels can differ slightly as AWS updates its screens.
 
-It works through **routing**. You attach the endpoint to a route table, and AWS adds a route whose destination is the S3 **prefix list** (`pl-xxxx`) and whose target is the endpoint (`vpce-xxxx`).
+The EC2 instance and S3 storage may be billed, so finish with the cleanup.
 
-| Feature | Gateway endpoint | Interface endpoint (PrivateLink) |
+## Step 1: Create the VPC
+
+1. Open **VPC > Your VPCs > Create VPC**.
+2. Choose **VPC only**.
+3. Name: `lab-vpc`. IPv4 CIDR: `10.0.0.0/16`.
+4. Click **Create VPC**.
+5. Select **Actions > Edit VPC settings**, enable **DNS hostnames** and save.
+
+## Step 2: Create the private subnet
+
+1. **VPC > Subnets > Create subnet**.
+2. VPC: `lab-vpc`. Name: `lab-private-subnet`.
+3. Availability Zone: `us-east-1a`. CIDR: `10.0.1.0/24`.
+4. Click **Create subnet**.
+
+## Step 3: Create the route table
+
+1. **VPC > Route tables > Create route table**.
+2. Name: `lab-private-rt`. VPC: `lab-vpc`.
+3. Open **Subnet associations > Edit subnet associations**.
+4. Select `lab-private-subnet` and save.
+
+Do not add any route. Only the `local` route should be there.
+
+## Step 4: Create two security groups
+
+**VPC > Security groups > Create security group**, with VPC `lab-vpc` for both.
+
+| Name | Inbound rule | Outbound rule |
 |---|---|---|
-| Services | S3 and DynamoDB | Most AWS services, including S3 |
-| How it works | Route table entry | Network interface with a private IP |
-| Cost | No charge | Hourly plus per GB |
-| Use from on-premises or peered VPC | No | Yes |
-| Security group | Not attached to the endpoint | Attached to the endpoint |
+| `lab-eice-sg` | None | Keep default (all traffic) |
+| `lab-ec2-sg` | SSH, port 22, source = `lab-eice-sg` | Keep default (all traffic) |
 
-## 2. Lab architecture
+## Step 5: Create the EC2 Instance Connect Endpoint (for login)
 
+1. **VPC > Endpoints > Create endpoint**.
+2. Name: `lab-eice`. Type: **EC2 Instance Connect Endpoint**.
+3. VPC: `lab-vpc`. Security group: `lab-eice-sg`. Subnet: `lab-private-subnet`.
+4. Create it and wait until the status is **Available**.
+
+## Step 6: Create the S3 bucket
+
+1. **S3 > Create bucket**.
+2. Region: `us-east-1`.
+3. Name: `vpce-lab-<your-account-id>-use1` (must be globally unique).
+4. Keep **Block all public access** on and create the bucket.
+
+## Step 7: Create the IAM role
+
+1. **IAM > Roles > Create role**.
+2. Trusted entity: **AWS service**. Use case: **EC2**.
+3. Skip the permission policies. Name: `lab-ec2-s3-role`. Create the role.
+4. Open the role, then **Add permissions > Create inline policy > JSON**.
+5. Paste this, replacing `YOUR-BUCKET` in both places:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "s3:ListAllMyBuckets", "Resource": "*" },
+    { "Effect": "Allow", "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::YOUR-BUCKET" },
+    { "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::YOUR-BUCKET/*" }
+  ]
+}
 ```
-Region: ap-south-1
-+------------------- VPC 10.0.0.0/16 --------------------+
-|  Private subnet 10.0.1.0/24                            |
-|                                                        |
-|  EC2 Instance        --->  EC2 (no public IP)          |      +-----------+
-|  Connect Endpoint    SSH        |                      |      |           |
-|                                 v                      |      | S3 bucket |
-|                       Private route table              |      |           |
-|                       10.0.0.0/16 -> local             |      +-----------+
-|                       pl-xxxx     -> vpce-xxxx --------|----------^
-+--------------------------------------------------------+
-        No Internet Gateway. No NAT Gateway.
-```
 
-**Prerequisites:** an AWS account with permission for EC2, VPC, IAM and S3. Run the commands in **AWS CloudShell** (region Mumbai, `ap-south-1`), in one session so the variables stay set.
+6. Policy name: `lab-s3-access`. Create the policy.
 
-**Cost:** the EC2 instance and S3 storage may be billed. Do the cleanup in Step 11.
+## Step 8: Launch the EC2 instance
 
-## 3. Step 1: Set variables
+1. **EC2 > Instances > Launch instances**.
+2. Name: `lab-private-ec2`. AMI: **Amazon Linux 2023**. Type: `t3.micro`.
+3. Key pair: **Proceed without a key pair**.
+4. **Network settings > Edit:**
+   - VPC: `lab-vpc`
+   - Subnet: `lab-private-subnet`
+   - Auto-assign public IP: **Disable**
+   - Select existing security group: `lab-ec2-sg`
+5. **Advanced details > IAM instance profile:** `lab-ec2-s3-role`.
+6. Launch and wait for the status checks to pass.
+
+## Step 9: Test BEFORE the gateway endpoint (should fail)
+
+1. Select the instance and click **Connect**.
+2. Open the **EC2 Instance Connect** tab.
+3. Choose the private IP / Instance Connect Endpoint option, select `lab-eice`, user `ec2-user`, and connect.
+
+Run:
 
 ```bash
-export AWS_DEFAULT_REGION=ap-south-1
-ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-BUCKET=vpce-lab-$ACCOUNT_ID-aps1
-ROLE=vpce-lab-ec2-role
-```
-
-## 4. Step 2: Create the VPC, subnet and route table
-
-```bash
-VPC_ID=$(aws ec2 create-vpc --cidr-block 10.0.0.0/16 \
-  --query Vpc.VpcId --output text)
-aws ec2 modify-vpc-attribute --vpc-id $VPC_ID --enable-dns-hostnames
-
-SUBNET_ID=$(aws ec2 create-subnet --vpc-id $VPC_ID \
-  --cidr-block 10.0.1.0/24 --availability-zone ap-south-1a \
-  --query Subnet.SubnetId --output text)
-
-RT_ID=$(aws ec2 create-route-table --vpc-id $VPC_ID \
-  --query RouteTable.RouteTableId --output text)
-aws ec2 associate-route-table --route-table-id $RT_ID --subnet-id $SUBNET_ID
-```
-
-Console: **VPC > Create VPC**, then **Subnets** and **Route tables**.
-
-## 5. Step 3: Create security groups and the connect endpoint
-
-The instance has no public IP, so we log in through an **EC2 Instance Connect Endpoint**. This is only for SSH and is separate from the S3 endpoint.
-
-```bash
-EICE_SG=$(aws ec2 create-security-group --group-name vpce-lab-eice \
-  --description "Instance Connect Endpoint" --vpc-id $VPC_ID \
-  --query GroupId --output text)
-
-EC2_SG=$(aws ec2 create-security-group --group-name vpce-lab-ec2 \
-  --description "Lab EC2" --vpc-id $VPC_ID \
-  --query GroupId --output text)
-
-aws ec2 authorize-security-group-ingress --group-id $EC2_SG \
-  --protocol tcp --port 22 --source-group $EICE_SG
-
-EICE_ID=$(aws ec2 create-instance-connect-endpoint \
-  --subnet-id $SUBNET_ID --security-group-ids $EICE_SG \
-  --query InstanceConnectEndpoint.InstanceConnectEndpointId --output text)
-```
-
-The default outbound rule (allow all) stays in place on both groups.
-
-## 6. Step 4: Create the S3 bucket and IAM role
-
-The endpoint gives the **network path**. IAM gives the **permission**. You need both.
-
-```bash
-aws s3api create-bucket --bucket $BUCKET \
-  --create-bucket-configuration LocationConstraint=ap-south-1
-
-cat > trust.json <<EOF
-{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
- "Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}
-EOF
-
-cat > s3-access.json <<EOF
-{"Version":"2012-10-17","Statement":[
- {"Effect":"Allow","Action":"s3:ListAllMyBuckets","Resource":"*"},
- {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::$BUCKET"},
- {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],
-  "Resource":"arn:aws:s3:::$BUCKET/*"}
-]}
-EOF
-
-aws iam create-role --role-name $ROLE \
-  --assume-role-policy-document file://trust.json
-aws iam put-role-policy --role-name $ROLE \
-  --policy-name s3-lab --policy-document file://s3-access.json
-aws iam create-instance-profile --instance-profile-name $ROLE
-aws iam add-role-to-instance-profile \
-  --instance-profile-name $ROLE --role-name $ROLE
-sleep 15   # let IAM changes propagate
-```
-
-## 7. Step 5: Launch the EC2 instance
-
-```bash
-AMI_ID=$(aws ssm get-parameter \
-  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
-  --query Parameter.Value --output text)
-
-INSTANCE_ID=$(aws ec2 run-instances --image-id $AMI_ID \
-  --instance-type t3.micro --subnet-id $SUBNET_ID \
-  --security-group-ids $EC2_SG --no-associate-public-ip-address \
-  --iam-instance-profile Name=$ROLE \
-  --query 'Instances[0].InstanceId' --output text)
-
-aws ec2 wait instance-status-ok --instance-ids $INSTANCE_ID
-
-# Repeat until this prints create-complete
-aws ec2 describe-instance-connect-endpoints \
-  --instance-connect-endpoint-ids $EICE_ID \
-  --query 'InstanceConnectEndpoints[0].State' --output text
-
-echo "Bucket name: $BUCKET"
-```
-
-## 8. Step 6: Test BEFORE creating the gateway endpoint (should fail)
-
-Connect to the instance:
-
-```bash
-aws ec2-instance-connect ssh --instance-id $INSTANCE_ID --connection-type eice
-```
-
-Console alternative: **EC2 > Instances > Connect > EC2 Instance Connect**, and choose the private IP option with your endpoint.
-
-On the **EC2 instance**:
-
-```bash
-export AWS_DEFAULT_REGION=ap-south-1
+export AWS_DEFAULT_REGION=us-east-1
 AWS_MAX_ATTEMPTS=1 aws s3 ls --cli-connect-timeout 10
 ```
 
-**Expected:** a connection timeout. There is no route to S3.
+**Expected:** connection timeout.
 
-Type `exit` to return to CloudShell.
+## Step 10: Create the S3 gateway endpoint
 
-## 9. Step 7: Create the S3 gateway endpoint
+1. **VPC > Endpoints > Create endpoint**.
+2. Name: `lab-s3-gw`. Type: **AWS services**.
+3. Search `s3` and select `com.amazonaws.us-east-1.s3` with **Type = Gateway**.
+4. VPC: `lab-vpc`.
+5. Route tables: select `lab-private-rt`.
+6. Policy: **Full access**. Create the endpoint.
+7. **Copy the endpoint ID** (`vpce-...`).
 
-```bash
-VPCE_ID=$(aws ec2 create-vpc-endpoint --vpc-id $VPC_ID \
-  --vpc-endpoint-type Gateway \
-  --service-name com.amazonaws.ap-south-1.s3 \
-  --route-table-ids $RT_ID \
-  --query VpcEndpoint.VpcEndpointId --output text)
-echo $VPCE_ID
-```
+Verify under **Route tables > lab-private-rt > Routes**: a `pl-...` destination now targets `vpce-...`.
 
-Console:
+## Step 11: Validate from EC2 (should succeed)
 
-1. Open **VPC > Endpoints > Create endpoint**.
-2. Choose **AWS services**.
-3. Search for `s3` and select `com.amazonaws.ap-south-1.s3` with **Type = Gateway**.
-4. Select the lab VPC and the **private route table**.
-5. Keep **Full access** as the policy and create the endpoint.
-
-Check the route that was added:
+Run on the instance, replacing `YOUR-BUCKET`:
 
 ```bash
-aws ec2 describe-route-tables --route-table-ids $RT_ID \
-  --query 'RouteTables[0].Routes' --output table
-```
-
-**Expected:** two routes, `10.0.0.0/16 -> local` and `pl-xxxx -> vpce-xxxx`.
-
-## 10. Step 8: Validate from EC2 (should succeed)
-
-Connect again with the command in Step 6, then run on the instance:
-
-```bash
-export AWS_DEFAULT_REGION=ap-south-1
-BUCKET=<paste-your-bucket-name>
-
+export AWS_DEFAULT_REGION=us-east-1
 aws s3 ls
 echo "hello through the gateway endpoint" > test.txt
-aws s3 cp test.txt s3://$BUCKET/
-aws s3 ls s3://$BUCKET/
-aws s3 cp s3://$BUCKET/test.txt downloaded.txt
+aws s3 cp test.txt s3://YOUR-BUCKET/
+aws s3 ls s3://YOUR-BUCKET/
+aws s3 cp s3://YOUR-BUCKET/test.txt downloaded.txt
 cat downloaded.txt
-```
-
-Confirm there is still no general internet access:
-
-```bash
 curl -I --connect-timeout 10 https://example.com
 ```
 
-**Expected:** S3 commands work, and `curl` times out.
+**Expected:** the S3 commands work and `curl` times out, so there is still no internet access.
 
-> `nslookup s3.ap-south-1.amazonaws.com` still returns public IP addresses. This is normal. The route table, not DNS, sends the traffic to the endpoint.
+## Step 12: Prove the traffic uses the endpoint
 
-## 11. Step 9: Prove the traffic uses the endpoint
+1. **S3 > your bucket > Permissions > Bucket policy > Edit**.
+2. Paste this, replacing `YOUR-BUCKET` and the endpoint ID:
 
-Add a bucket policy that denies upload and download unless the request comes through your endpoint. In **CloudShell**:
-
-```bash
-cat > bucket-policy.json <<EOF
-{"Version":"2012-10-17","Statement":[{
- "Sid":"OnlyThroughVpce","Effect":"Deny","Principal":"*",
- "Action":["s3:GetObject","s3:PutObject"],
- "Resource":"arn:aws:s3:::$BUCKET/*",
- "Condition":{"StringNotEquals":{"aws:sourceVpce":"$VPCE_ID"}}
-}]}
-EOF
-
-aws s3api put-bucket-policy --bucket $BUCKET --policy file://bucket-policy.json
-aws s3 cp s3://$BUCKET/test.txt from-cloudshell.txt
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "OnlyThroughVpce",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["s3:GetObject", "s3:PutObject"],
+    "Resource": "arn:aws:s3:::YOUR-BUCKET/*",
+    "Condition": {
+      "StringNotEquals": { "aws:sourceVpce": "vpce-XXXXXXXX" }
+    }
+  }]
+}
 ```
 
-| Where you run the download | Expected result |
-|---|---|
-| CloudShell (outside the VPC) | Fails with 403 Forbidden |
-| EC2 (through the endpoint) | Succeeds |
+3. Save, then test:
+   - **Console:** select `test.txt` and click **Download**. It should show Access Denied.
+   - **EC2:** `aws s3 cp s3://YOUR-BUCKET/test.txt again.txt` should succeed.
 
-## 12. Step 10 (optional): Restrict with an endpoint policy
-
-An endpoint policy limits what can be reached **through the endpoint**.
-
-```bash
-cat > endpoint-policy.json <<EOF
-{"Version":"2012-10-17","Statement":[{
- "Effect":"Allow","Principal":"*","Action":"s3:*",
- "Resource":["arn:aws:s3:::$BUCKET","arn:aws:s3:::$BUCKET/*"]
-}]}
-EOF
-
-aws ec2 modify-vpc-endpoint --vpc-endpoint-id $VPCE_ID \
-  --policy-document file://endpoint-policy.json
-```
-
-Wait a minute, then on EC2:
-
-- `aws s3 ls s3://$BUCKET/` succeeds.
-- `aws s3 ls` fails with AccessDenied, because listing all buckets is no longer allowed by the endpoint.
-
-> This policy also blocks Amazon Linux package repositories, which are hosted in S3, so `dnf` will fail. Add them to the policy in real environments.
-
-Restore full access:
-
-```bash
-aws ec2 modify-vpc-endpoint --vpc-endpoint-id $VPCE_ID --reset-policy
-```
-
-## 13. Troubleshooting
+## Troubleshooting
 
 | Problem | Check |
 |---|---|
-| S3 command times out | Endpoint is on the route table of **this** subnet; security group and network ACL allow HTTPS out and return traffic |
-| Access Denied / 403 | IAM role, bucket policy and endpoint policy |
-| Unable to locate credentials | Instance profile is attached to the EC2 instance |
-| Works for one bucket, times out for another | The other bucket is in a different region; gateway endpoints cover the same region only |
-| `aws sts get-caller-identity` times out on EC2 | Expected. STS is not S3 and has no route in this lab |
-| Cannot SSH | Connect endpoint is `create-complete`; EC2 group allows port 22 from its group |
+| Timeout after Step 10 | `lab-private-rt` is associated with the subnet and selected on the endpoint |
+| Access Denied on EC2 | IAM role is attached; bucket name and endpoint ID are correct |
+| Unable to locate credentials | Instance profile `lab-ec2-s3-role` is attached |
+| Cannot connect to EC2 | Endpoint is Available; `lab-ec2-sg` allows port 22 from `lab-eice-sg` |
 
-## 14. Step 11: Cleanup
+## Cleanup (in this order)
 
-Run in **CloudShell**. These commands permanently delete the lab resources.
-
-```bash
-aws ec2 terminate-instances --instance-ids $INSTANCE_ID
-aws ec2 wait instance-terminated --instance-ids $INSTANCE_ID
-
-aws ec2 delete-instance-connect-endpoint --instance-connect-endpoint-id $EICE_ID
-aws ec2 delete-vpc-endpoints --vpc-endpoint-ids $VPCE_ID
-
-aws s3api delete-bucket-policy --bucket $BUCKET
-aws s3 rb s3://$BUCKET --force
-
-aws iam remove-role-from-instance-profile \
-  --instance-profile-name $ROLE --role-name $ROLE
-aws iam delete-instance-profile --instance-profile-name $ROLE
-aws iam delete-role-policy --role-name $ROLE --policy-name s3-lab
-aws iam delete-role --role-name $ROLE
-```
-
-Wait a few minutes until the connect endpoint is fully deleted, then:
-
-```bash
-aws ec2 delete-security-group --group-id $EC2_SG
-aws ec2 delete-security-group --group-id $EICE_SG
-aws ec2 delete-subnet --subnet-id $SUBNET_ID
-aws ec2 delete-route-table --route-table-id $RT_ID
-aws ec2 delete-vpc --vpc-id $VPC_ID
-```
-
-## 15. Summary
-
-| Test | Result |
-|---|---|
-| S3 access before the endpoint | Timeout |
-| S3 access after the endpoint | Success |
-| Internet access from EC2 | Still blocked |
-| Download from outside the VPC with the bucket policy | Denied |
+1. **EC2:** terminate `lab-private-ec2`.
+2. **VPC > Endpoints:** delete `lab-s3-gw` and `lab-eice`, and wait until they are gone.
+3. **S3:** delete the bucket policy, then **Empty** and **Delete** the bucket.
+4. **IAM:** delete `lab-ec2-s3-role`.
+5. **VPC:** delete `lab-ec2-sg`, then `lab-eice-sg`, the subnet, the route table and `lab-vpc`.
